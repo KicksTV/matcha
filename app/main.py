@@ -2,7 +2,9 @@ import asyncio
 from asyncio import exceptions
 import json
 import logging
+import threading
 import redis
+import requests
 import traceback
 
 from asyncio.exceptions import CancelledError
@@ -26,6 +28,9 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.helpers.db import (
     update_ordinal,
+    update_queue_prefs,
+    record_runner_status,
+    get_match_statuses,
     add_user,
     del_user,
     get_all_users,
@@ -96,6 +101,203 @@ def client_key(player: dict) -> str:
     return str(player.get('userId') or player.get('id'))
 
 
+# --- live race status (B4/B5) ---------------------------------------------------
+# One vocabulary on the wire, matching what the app's RunnerStatus parser accepts
+# (and what Django's MatchProgress stores). `dq` covers both DQ and DSQ: the app
+# folds a DQ into its out-state, and Django keeps the precise code on the result.
+TERMINAL_STATUSES = ('finished', 'dnf', 'dns', 'dq', 'dropped')
+
+_STATUS_ALIASES = {
+    'ready': 'ready', 'joined': 'ready', 'accepted': 'ready',
+    'notstarted': 'ready', 'not_started': 'ready',
+    'racing': 'racing', 'running': 'racing', 'live': 'racing', 'oncourse': 'racing',
+    'finished': 'finished', 'finish': 'finished', 'done': 'finished',
+    'complete': 'finished', 'completed': 'finished',
+    'dnf': 'dnf',
+    'dq': 'dq', 'dsq': 'dq',
+    'dns': 'dns',
+    'dropped': 'dropped', 'disconnected': 'dropped', 'offline': 'dropped', 'lost': 'dropped',
+}
+
+# The shortest gap between two progress reports for the same runner (B5). Terminal
+# statuses are never throttled — the last frame of a race always gets through.
+PROGRESS_THROTTLE_SECONDS = 2
+
+
+def normalize_status(raw):
+    """Map any spelling of a race status onto the wire vocabulary (or None)."""
+    if raw is None:
+        return None
+    key = str(raw).strip().lower()
+    if not key:
+        return None
+    return _STATUS_ALIASES.get(key)
+
+
+def is_terminal(status) -> bool:
+    return (normalize_status(status) or status) in TERMINAL_STATUSES
+
+
+def runner_for_match(match, *, player_id=None, user_id=None):
+    """Find one runner in a stored match doc by PLAYER id or USER id."""
+    if not match:
+        return None
+    keys = set()
+    for value in (player_id, user_id):
+        if value not in (None, ''):
+            keys.add(str(value))
+    if not keys:
+        return None
+    for player in match.get('players') or []:
+        if str(player.get('id')) in keys or str(player.get('userId')) in keys:
+            return player
+    return None
+
+
+def runner_identity(runner):
+    """(player_id, user_id) for a match player entry; (None, None) if absent."""
+    if not runner:
+        return None, None
+    return str(runner.get('id')), str(runner.get('userId') or '')
+
+
+def _full_name(runner) -> str:
+    if not runner:
+        return ''
+    return ' '.join(p for p in [runner.get('firstName'), runner.get('lastName')] if p).strip()
+
+
+def _post_json(url, body, headers, timeout=3):
+    try:
+        resp = requests.post(url, data=json.dumps(body), headers=headers, timeout=timeout)
+        if resp.status_code >= 400:
+            logger.warning(f'POST {url} -> {resp.status_code}: {resp.text[:200]}')
+    except Exception as e:
+        logger.debug(f'POST {url} failed: {e!r}')
+
+
+def _report_progress(match_id, player_id, user_id, tick: dict):
+    """B5: forward a throttled live tick to Django (background thread).
+
+    Called from the websocket receive path, so it must never block or raise: the
+    relay to the other runners has already gone out by the time this runs.
+    """
+    status = normalize_status(tick.get('status')) or tick.get('status')
+    terminal = status in TERMINAL_STATUSES
+    try:
+        if not terminal and pub is not None:
+            # SET NX EX is the whole throttle: the first tick in a window wins.
+            if not pub.set(f'progress_throttle:{match_id}:{player_id}', '1',
+                           nx=True, ex=PROGRESS_THROTTLE_SECONDS):
+                return
+    except Exception as e:
+        logger.debug(f'progress throttle failed: {e!r}')
+
+    body = {
+        'playerId': str(player_id),
+        'km': tick.get('km'),
+        'elapsedSeconds': tick.get('elapsedSeconds'),
+        'status': status,
+    }
+    if user_id:
+        body['userId'] = str(user_id)
+    if tick.get('place'):
+        body['place'] = tick.get('place')
+    if tick.get('performance') not in (None, ''):
+        body['performance'] = str(tick.get('performance'))
+    # Drop keys Django would store as nulls.
+    body = {k: v for k, v in body.items() if v not in (None, '')}
+
+    base = (config.baseUrl or '').rstrip('/')
+    if not base:
+        return
+    headers = {'Content-Type': 'application/json'}
+    if config.django_auth_token:
+        headers['Authorization'] = f'Token {config.django_auth_token}'
+    url = f'{base}/api/matches/{match_id}/progress/report/'
+    threading.Thread(target=_post_json, args=(url, body, headers), daemon=True).start()
+
+
+async def push_runner_status(match_id, player_id, status, *, km=None, elapsed=None,
+                             place=None, performance=None):
+    """Record + broadcast one runner's authoritative status to the match (B4).
+
+    Used by the Django -> matcha hook (`POST /match-event/`) and by the dropped
+    push when a socket dies mid-race. The frame keeps the `matchResult` shape and
+    carries a bare `progress` block with no result `id`, so the app's live
+    standings move the runner while `handleMatchResult` skips it as "not a
+    persisted row" — backward compatible with the 1v1 client.
+    """
+    match_id = str(match_id)
+    player_id = str(player_id)
+    status = normalize_status(status) or status
+    match = await get_match(match_id)
+    runner = runner_for_match(match, player_id=player_id)
+
+    tick = {'status': status, 'km': km, 'elapsedSeconds': elapsed,
+            'place': place, 'performance': performance}
+    await record_runner_status(match_id, player_id, tick)
+
+    progress = {
+        'km': float(km) if km not in (None, '') else 0.0,
+        'elapsedSeconds': int(float(elapsed)) if elapsed not in (None, '') else 0,
+        'status': status,
+    }
+    if place not in (None, ''):
+        progress['place'] = int(place)
+    player_result = {'id': None, 'player': player_id, 'progress': progress}
+    if performance not in (None, ''):
+        player_result['performance'] = str(performance)
+    if runner:
+        player_result['userId'] = str(runner.get('userId') or '')
+        if runner.get('avatar'):
+            player_result['avatar'] = runner.get('avatar')
+        if runner.get('ordinal') is not None:
+            player_result['ordinal'] = runner.get('ordinal')
+        name = _full_name(runner)
+        if name:
+            player_result['name'] = name
+        player_result.setdefault('firstName', runner.get('firstName') or '')
+        player_result.setdefault('lastName', runner.get('lastName') or '')
+
+    frame = {
+        'type': 'matchResult',
+        'matchId': int(match_id) if match_id.isdigit() else match_id,
+        # Same convention as the app's own relay frames: userId carries the PLAYER id.
+        'userId': player_id,
+        'playerResult': player_result,
+    }
+    try:
+        await MatchMaking.broadcast_json_async(f'match:{match_id}', frame)
+    except Exception as e:
+        logger.debug(f'push_runner_status broadcast failed: {e!r}')
+    return frame
+
+
+async def _drop_from_matches(ws, user_id):
+    """A socket that vanishes mid-race becomes `dropped` for the others (B4)."""
+    match_ids = list(MATCH_SESSIONS.pop(id(ws), set()) or [])
+    if not match_ids or not user_id:
+        return
+    for match_id in match_ids:
+        try:
+            match = await get_match(match_id)
+            runner = runner_for_match(match, user_id=user_id)
+            if not runner:
+                continue
+            player_id, _ = runner_identity(runner)
+            statuses = await get_match_statuses(match_id)
+            current = (statuses.get(player_id) or {}).get('status')
+            if is_terminal(current):
+                continue
+            last = statuses.get(player_id) or {}
+            await push_runner_status(match_id, player_id, 'dropped',
+                                     km=last.get('km'), elapsed=last.get('elapsedSeconds'),
+                                     place=last.get('place'))
+        except Exception as e:
+            logger.debug(f'dropped push for match {match_id} failed: {e!r}')
+
+
 async def is_websocket_active(ws: WebSocket) -> bool:
     if not (ws.application_state == WebSocketState.CONNECTED and ws.client_state == WebSocketState.CONNECTED):
         return False
@@ -134,6 +336,68 @@ def get_queue_count(request):
         create_indexes()
     logger.debug(f"queue count: {count}")
     return JSONResponse({"queueCount": count})
+
+def match_config(request):
+    """The race formats this matchmaker actually honours (B1).
+
+    The app's selector reads this so it can never promise a field size the server
+    would silently clamp. `supported` lists the product formats (2 = 1v1, 6 = the
+    full field); any integer in [min, max] is still accepted and clamped.
+    """
+    return JSONResponse({
+        'min': config.min_field_size,
+        'max': config.max_field_size,
+        'default': config.default_field_size,
+        'supported': list(config.supported_field_sizes),
+        'fillWaitSeconds': config.fill_wait_seconds,
+        'pollSeconds': config.poll_seconds,
+        'groupStatus': True,
+        'progressSnapshot': '/api/matches/<id>/progress/',
+    })
+
+
+async def match_event(request):
+    """Django -> matcha: one runner's authoritative status changed (B4).
+
+    POST {matchId, playerId?, userId?, status, place?, performance?, km?, elapsedSeconds?}
+    Records the status in Redis and relays a `matchResult` frame carrying only a
+    `progress` block, so every live client moves that runner to finished / DNF /
+    DNS / DQ (or dropped) without inferring it from silence. Token is optional:
+    checked only when MATCHA_INTERNAL_TOKEN is configured on matcha.
+    """
+    if config.internal_token:
+        given = request.headers.get('x-matcha-token') or ''
+        if given != config.internal_token:
+            return JSONResponse({'error': 'forbidden'}, status_code=403)
+    try:
+        data = await request.json()
+    except Exception:
+        return JSONResponse({'error': 'bad json'}, status_code=400)
+    if not isinstance(data, dict):
+        return JSONResponse({'error': 'bad payload'}, status_code=400)
+
+    match_id = str(data.get('matchId') or data.get('match_id') or '')
+    player_id = str(data.get('playerId') or data.get('player_id') or '')
+    user_id = str(data.get('userId') or data.get('user_id') or '')
+    if not match_id or not (player_id or user_id):
+        return JSONResponse({'error': 'matchId and playerId or userId are required'}, status_code=400)
+    if not player_id:
+        match = await get_match(match_id)
+        runner = runner_for_match(match, user_id=user_id)
+        player_id, _ = runner_identity(runner)
+    if not player_id:
+        return JSONResponse({'error': 'unknown runner'}, status_code=404)
+
+    frame = await push_runner_status(
+        match_id, player_id, data.get('status'),
+        km=data.get('km'),
+        elapsed=data.get('elapsedSeconds', data.get('elapsed_seconds')),
+        place=data.get('place'),
+        performance=data.get('performance'),
+    )
+    return JSONResponse({'ok': True, 'matchId': match_id, 'playerId': player_id,
+                         'frame': frame})
+
 
 pub = redis.Redis(**config.redis_options)
 
@@ -205,6 +469,49 @@ class QueuePubSubListener(object):
         except Exception as e:
             logger.error(e)
             logger.debug(f'Failed to delete user from queue: {self.users}')
+
+class GroupStatusListener(object):
+    """B2: fan the worker's held-group status out to the searching sockets.
+
+    The worker publishes `{max, joined, members, athletes[], events, remaining}`
+    on the `group_status` channel every scan (poll interval, default 2 s). Each
+    member's queue socket gets `{type: 'groupStatus', joined, max, athletes[]}` —
+    the exact frame the app's queue controller already parses.
+    """
+
+    def __init__(self):
+        self.channel = 'group_status'
+        self.pubsub = pub.pubsub(ignore_subscribe_messages=False)
+        self.pubsub.subscribe(**{self.channel: self.handler})
+        self.thread = self.pubsub.run_in_thread(sleep_time=0.001)
+
+    def handler(self, message):
+        data = message.get('data')
+        if not data:
+            return
+        try:
+            payload = json.loads(data.decode() if isinstance(data, (bytes, bytearray)) else data)
+        except Exception as e:
+            logger.error(f'groupStatus: unreadable payload {e!r}')
+            return
+        members = [str(m) for m in payload.get('members') or []]
+        if not members:
+            return
+        frame = {
+            'type': 'groupStatus',
+            'joined': payload.get('joined', len(members)),
+            'max': payload.get('max'),
+            'athletes': payload.get('athletes') or [],
+            'events': payload.get('events') or [],
+            'remaining': payload.get('remaining'),
+        }
+        for member in members:
+            ws = queue_listener.clients.get(member)
+            if ws is None:
+                continue
+            if not send_to_socket(ws, frame):
+                logger.debug(f'groupStatus for {member}: socket gone')
+
 
 class MatchPubSubListener(object):
     def __init__(self):
@@ -320,6 +627,13 @@ class MatchPubSubListener(object):
                             asyncio.run(_remove_user_queue(pid))
                         except Exception:
                             pass
+                        # B7 seed: everyone who accepted is in the race, on the grid.
+                        try:
+                            asyncio.run(record_runner_status(
+                                match_id, str(player.get('id')),
+                                {'status': 'ready', 'km': 0, 'elapsedSeconds': 0}))
+                        except Exception as e:
+                            logger.debug(f'could not seed ready status for {pid}: {e}')
 
                 if len(missing_players):
                     logger.error(f'Player missing from MatchPubSubListener: {missing_players}')
@@ -345,9 +659,14 @@ class MatchPubSubListener(object):
 
 
 queue_listener = QueuePubSubListener()
+group_listener = GroupStatusListener()
 match_listener = MatchPubSubListener()
 
 match_making_sessions = {'match-making': []}
+
+# Which match(es) a socket is subscribed to: id(ws) -> {match_id}. A socket that
+# disappears mid-race is reported as `dropped` to the rest of its field (B4).
+MATCH_SESSIONS = {}
 
 class MatchMaking(WebSocketEndpoint):
 
@@ -450,6 +769,10 @@ class MatchMaking(WebSocketEndpoint):
 
             await _remove_user_queue(user_id)
 
+            # If this socket was in a live match and the runner was not already
+            # finished/dnf'd, the rest of the field must see them as `dropped` (B4).
+            await _drop_from_matches(websocket, user_id)
+
             await sync_to_async(self.broadcast_json)(
                 self.channel_name,
                 {"type": "updateQueue", "action": "REMOVE", "user": self.userDict}
@@ -523,10 +846,25 @@ class MatchMaking(WebSocketEndpoint):
     @staticmethod
     def add_session_to_match(ws: WebSocket, match_id: str):
         match_key = f'match:{match_id}'
-        if match_key in match_making_sessions:
-            match_making_sessions[match_key].append(ws)
-        else:
-            match_making_sessions[match_key] = [ws]
+        sessions = match_making_sessions.setdefault(match_key, [])
+        if ws not in sessions:
+            sessions.append(ws)
+        # Remember it for the dropped push: a socket that dies mid-race is
+        # reported to the rest of its field (B4).
+        MATCH_SESSIONS.setdefault(id(ws), set()).add(str(match_id))
+
+    @staticmethod
+    async def broadcast_json_async(channel: str, json_payload: dict):
+        """Send a frame from an async handler (the loop owns the sockets there)."""
+        for ws in list(match_making_sessions.get(channel, [])):
+            try:
+                await ws.send_json(json_payload)
+            except Exception as e:
+                logger.debug(e)
+                try:
+                    match_making_sessions[channel].remove(ws)
+                except ValueError:
+                    pass
 
     @staticmethod
     def broadcast_json(channel: str, json: dict, init_ws: WebSocket = None):
@@ -703,6 +1041,9 @@ class MatchMaking(WebSocketEndpoint):
         player = self.userDict["player"]
         ordinal = float(player["ordinal"])
         events = self.userDict["events"]
+        # B1: the race format the runner picked (2 = 1v1, 6 = 6-way). Optional —
+        # an older client sends nothing and gets the configured default (6).
+        field_size = self.userDict.get("fieldSize")
 
         # logger.debug(f"Rating for {user_id} is {ordinal}.")
         if not user_id:
@@ -713,8 +1054,14 @@ class MatchMaking(WebSocketEndpoint):
         if not user or 'playerId' not in user:
             user = await add_user(self.userDict)
         else:
-            # logger.debug(f"Updating ordinal {ordinal} for {user_id}.")
-            await update_ordinal(user_id, ordinal)
+            # A returning runner keeps their Redis doc, but the format they are
+            # queueing for NOW is what the worker must honour — rewrite fieldSize
+            # (and the avatar, if the app sent one this time) on every join.
+            await update_queue_prefs(
+                user_id, ordinal, field_size=field_size,
+                avatar=player.get('avatar'),
+            )
+            user = await aget_user(user_id) or user
         
         await _put_user_queue(user_id, ordinal)
         queue_listener.add_user(user)
@@ -794,18 +1141,69 @@ class MatchMaking(WebSocketEndpoint):
         #        'performance': "180.0",
         #        'formattedPerformance': "3:00.00",
         #        'disqualification': '',
+        #        'progress': {'km': 3.2, 'elapsedSeconds': 600, 'status': 'racing'},
         #     }
         # }
         try:
-            match_id = result['matchId']
-            # await sync_to_async(self.broadcast_json)(
-            #     f'match:{match_id}',
-            #     {"type": "matchResult", "result": result}
-            # )
-            await sync_to_async(self.broadcast_json)(
-                f'match:{match_id}',
-                result
+            match_id = str(result.get('matchId') or result.get('match') or '')
+            frame = dict(result)
+            if match_id:
+                frame['matchId'] = result.get('matchId', match_id)
+            player_result = dict(frame.get('playerResult') or {})
+            progress = dict(player_result.get('progress') or {})
+
+            match = await get_match(match_id) if match_id else None
+            # A relay frame's `userId` is the PLAYER id (the app sends `result.player`),
+            # while an older/bot frame may carry the USER id. Try both.
+            runner = runner_for_match(
+                match,
+                player_id=player_result.get('player') or frame.get('userId'),
+                user_id=frame.get('userId'),
             )
+            player_id, user_id = runner_identity(runner)
+
+            if runner:
+                # B8: avatar / ordinal / name ride the relayed frame so live rows and
+                # map pins don't need the roster to have hydrated.
+                if not player_result.get('avatar') and runner.get('avatar'):
+                    player_result['avatar'] = runner['avatar']
+                if not player_result.get('ordinal') and runner.get('ordinal') is not None:
+                    player_result['ordinal'] = runner['ordinal']
+                if not player_result.get('name'):
+                    name = _full_name(runner)
+                    if name:
+                        player_result['name'] = name
+                # B4: the runner's own frame is authoritative for their status.
+                status = normalize_status(progress.get('status') or player_result.get('status'))
+                if status is None and (progress or player_result.get('performance')):
+                    status = 'racing'
+                if status:
+                    progress['status'] = status
+                    player_result['status'] = status
+            else:
+                # Unknown runner (match doc gone): still normalise what was sent so
+                # the other clients see a status they understand.
+                status = normalize_status(progress.get('status') or player_result.get('status'))
+                if status:
+                    progress['status'] = status
+
+            if progress:
+                player_result['progress'] = progress
+            frame['playerResult'] = player_result
+
+            if player_id:
+                tick = {
+                    'status': progress.get('status') or player_result.get('status') or 'racing',
+                    'km': progress.get('km'),
+                    'elapsedSeconds': progress.get('elapsedSeconds'),
+                    'place': progress.get('place') or player_result.get('place'),
+                    'performance': player_result.get('performance'),
+                }
+                await record_runner_status(match_id, player_id, tick)
+                # B5: throttled progress snapshot to Django (background, non-blocking).
+                _report_progress(match_id, player_id, user_id, tick)
+
+            await sync_to_async(self.broadcast_json)(f'match:{match_id}', frame)
         except Exception as e:
             logger.debug(f'Got error: {e}')
             logger.debug(f'Received result: {result}')
@@ -938,6 +1336,8 @@ middleware = [
 routes = [
     Route("/queue-data/", queue_data, methods=["GET"]),
     Route("/queue-count/", get_queue_count, methods=["GET"]),
+    Route("/match-config/", match_config, methods=["GET"]),
+    Route("/match-event/", match_event, methods=["POST"]),
     WebSocketRoute("/match-making/", MatchMaking),
 ]
 

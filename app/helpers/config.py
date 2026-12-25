@@ -26,6 +26,28 @@ class Config:
     # Legacy alias (main_old.py, docs). New code uses the group's own size.
     players_per_match = max_players_per_match
 
+    # --- race format (fieldSize) -------------------------------------------------
+    # A queued runner asks for a field of `user.fieldSize` runners: 2 = 1v1,
+    # 6 = 6-way. Anything in [min_field_size, max_field_size] is honoured; anything
+    # outside is clamped, and a missing value means the default (the max). A group is
+    # only ever built from runners who asked for the SAME cap, so a 1v1 request can
+    # never be pooled into a 6-way race (docs/multi-athlete-race-design.md B1).
+    min_field_size = max(2, min(min_players_per_match, max_players_per_match))
+    max_field_size = max_players_per_match
+    default_field_size = max(
+        min_field_size,
+        min(max_field_size, int(os.getenv("MATCHA_DEFAULT_FIELD_SIZE", max_players_per_match) or max_players_per_match)),
+    )
+    # The formats the product offers (the app's selector). Any int in the range is
+    # still accepted so a newer client is not rejected by an older matcha.
+    supported_field_sizes = tuple(sorted({min_field_size, max_field_size}))
+    # How often the worker scans the queue. Also bounds how quickly a partial group's
+    # `groupStatus` reaches the searching clients (design target: ~2 s).
+    poll_seconds = max(1, int(os.getenv("MATCHA_POLL_SECONDS", 2) or 2))
+    # Shared secret for Django -> matcha status pushes (`POST /match-event/`). Empty =
+    # open (dev); when set on either side it must match.
+    internal_token = os.getenv("MATCHA_INTERNAL_TOKEN", "")
+
     redis_options = {
         'host': os.getenv("REDIS_HOST", ''),
         'port': os.getenv("REDIS_PORT", 6379),
@@ -36,5 +58,25 @@ class Config:
     redis_url = os.getenv("REDIS_URL", '')
     baseUrl = os.getenv("BASE_URL", '')
     django_auth_token = os.getenv("DJANGO_AUTH_TOKEN", '') or os.environ['django_auth_token']
-    
+
+
+def normalize_field_size(raw, default=None, minimum=None, maximum=None) -> int:
+    """Coerce a requested race field size to a usable group cap.
+
+    None / '' / garbage -> the default (6). Anything numeric is clamped into
+    [min_field_size, max_field_size], so `2` stays a 1v1 and `6` a 6-way while an
+    out-of-range request still gets a race instead of an error.
+    """
+    lo = config.min_field_size if minimum is None else minimum
+    hi = config.max_field_size if maximum is None else maximum
+    fallback = config.default_field_size if default is None else default
+    if raw is None or raw == '':
+        return max(lo, min(hi, int(fallback)))
+    try:
+        value = int(float(raw))
+    except (TypeError, ValueError):
+        return max(lo, min(hi, int(fallback)))
+    return max(lo, min(hi, value))
+
+
 config = Config()

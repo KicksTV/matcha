@@ -14,7 +14,7 @@ from typing import Optional
 from threading import Timer
 
 from app.helpers.db import add_match, get_match, aget_user, get_user
-from app.helpers.config import config
+from app.helpers.config import config, normalize_field_size
 
 logger = logging.getLogger("matcha_worker")
 logger.setLevel(logging.DEBUG)
@@ -36,8 +36,9 @@ def _as_str(pid) -> str:
     return str(pid)
 
 
-def publish_match(player_ids: list, event: str):
-    logger.debug(f"Publishing match for {len(player_ids)} players: {player_ids}")
+def publish_match(player_ids: list, event: str, field_size: Optional[int] = None):
+    logger.debug(f"Publishing match for {len(player_ids)} players "
+                 f"(field size {field_size}): {player_ids}")
 
     # create match sql record
     match_data = {
@@ -115,22 +116,76 @@ def _within(rank_a, rank_b, window) -> bool:
     return (rank_b - window) <= rank_a <= (rank_b + window)
 
 
+def _athlete_from_queue_doc(user_data: dict) -> dict:
+    """Shape a queued runner's Redis doc like Django's PlayerRank.to_dict().
+
+    The app's `playerRankFromPayload` reads the same keys from a `groupStatus`
+    roster as from a `matchFound` payload, so the searching tiles get a name,
+    ordinal/rank and avatar without a second round trip (B2/B11).
+    """
+    player_id = str(user_data.get('playerId') or '')
+    return {
+        'playerId': player_id,
+        'id': player_id,
+        'userId': str(user_data.get('id') or ''),
+        'firstName': user_data.get('firstName') or '',
+        'lastName': user_data.get('lastName') or '',
+        'gender': user_data.get('gender') or '',
+        'dob': user_data.get('dob'),
+        'rank': user_data.get('rank'),
+        'ordinal': user_data.get('ordinal'),
+        'mu': user_data.get('mu'),
+        'sigma': user_data.get('sigma'),
+        'season': user_data.get('season'),
+        'inPlacements': user_data.get('inPlacements'),
+        'elo': user_data.get('elo'),
+        'avatar': user_data.get('avatar'),
+    }
+
+
+def publish_group_status(group: list, group_docs: list, field_cap: int, events: list,
+                         seconds_left: int = 0):
+    """B2: tell the held runners where their field stands (`2 of 6 joined`).
+
+    Published on the `group_status` channel; the API process fans it out to the
+    members' sockets as `{type: 'groupStatus', joined, max, athletes[]}`.
+    """
+    payload = {
+        'max': int(field_cap),
+        'joined': len(group),
+        'members': [str(m) for m in group],
+        'athletes': [_athlete_from_queue_doc(doc) for doc in group_docs if doc],
+        'events': list(events or []),
+        'remaining': int(max(0, seconds_left)),
+        'ts': time.time(),
+    }
+    try:
+        pub.publish("group_status", json.dumps(payload))
+    except Exception as e:  # a status push must never break matchmaking
+        logger.error(f"Failed to publish groupStatus: {e}")
+
+
 def find_matches():
-    """Group queued players into one match of up to MATCH_MAX_PLAYERS runners.
+    """Group queued players into one match of the race format they asked for.
 
-    One pop, N players: as soon as MATCH_MIN_PLAYERS (default 2) compatible players are
-    queued a match is created, and it fills to the max (default 6). Compatibility =
-    a shared EVENT (a 1.5K runner cannot race a 5K runner) plus, when the pool is busy,
-    an overlapping rank window. In a thin pool the rank window is dropped entirely, so
-    two players at opposite ends of the ladder still get a race instead of both waiting.
+    A runner joins with `user.fieldSize` (2 = 1v1, 6 = 6-way, stored on their
+    Redis doc, clamped into [min_field_size, max_field_size]). B1: a group is only
+    ever built from runners queued for the SAME cap and never grows past it, so a
+    1v1 request can never be pooled into a 6-way race. A group of 2–6 pops as soon
+    as `min_players_per_match` compatible runners are queued and either the cap is
+    reached or the oldest member has waited `fill_wait_seconds`.
 
-    Every member of a group must share the SAME event — the intersection narrows as the
-    group grows, which is why the event is only chosen once the group is closed.
+    Compatibility = shared EVENT (a 1.5K runner cannot race a 5K runner) plus,
+    when the pool is busy, an overlapping rank window; in a thin pool the rank
+    window is dropped entirely. While a group is held, the worker publishes its
+    size to the `group_status` channel (B2) so the searching clients can show
+    `2 of 6 joined` with the other runner named.
     """
     queued = [(_as_str(pid), score) for pid, score in
               matchmaking_pool.zscan_iter("matchmaking_time")]
     numb_in_queue = len(queued)
     thin_pool = numb_in_queue <= config.thin_pool_threshold
+    queue_times = {player_id: score for player_id, score in queued}
 
     logger.info(f"------------------------------")
     logger.info(f"{numb_in_queue} in queue (thin pool: {thin_pool})")
@@ -160,9 +215,13 @@ def find_matches():
             logger.info(f"No events.... skipping: {player_id}")
             continue
 
+        # B1: the race format this runner asked for is the group's cap.
+        field_cap = normalize_field_size(player_data.get('fieldSize'))
+
         waited = _waited_seconds(queued_at)
         window = _rank_window(waited, thin_pool)
-        logger.info(f"Checking: {player_id} rank={player_rank} waited={waited}s window={window}")
+        logger.info(f"Checking: {player_id} rank={player_rank} waited={waited}s "
+                    f"window={window} fieldSize={field_cap}")
 
         candidates = []
         for opponent_id, opponent_rank in ranks.items():
@@ -173,12 +232,14 @@ def find_matches():
             if not opponent_data:
                 logger.error(f'No player data for {opponent_id}')
                 continue
+            # B1: never pool two runners who asked for different formats.
+            if normalize_field_size(opponent_data.get('fieldSize')) != field_cap:
+                continue
             opponent_events = set(opponent_data.get('events') or [])
             if not opponent_events & player_events:
                 continue
 
-            opponent_waited = _waited_seconds(
-                matchmaking_pool.zscore("matchmaking_time", opponent_id))
+            opponent_waited = _waited_seconds(queue_times.get(opponent_id))
 
             # Both directions must agree: the candidate has to be inside this player's
             # window and this player inside the candidate's own (widened by their wait).
@@ -193,15 +254,17 @@ def find_matches():
                 'rank': opponent_rank,
                 'waited': opponent_waited,
                 'events': opponent_events,
+                'doc': opponent_data,
             })
 
         # Longest waiters first: the people who have been staring at the spinner get in.
         candidates.sort(key=lambda c: c['waited'], reverse=True)
 
         group = [player_id]
+        group_docs = {player_id: player_data}
         common_events = set(player_events)
         for candidate in candidates:
-            if len(group) >= config.max_players_per_match:
+            if len(group) >= field_cap:
                 break
             shared = common_events & candidate['events']
             if not shared:
@@ -209,35 +272,43 @@ def find_matches():
                 continue
             group.append(candidate['id'])
             common_events = shared
-            taken.add(candidate['id'])
+            group_docs[candidate['id']] = candidate['doc']
+
+        oldest_waited = max(_waited_seconds(queue_times.get(pid)) for pid in group)
+        fill_wait_left = max(0, config.fill_wait_seconds - oldest_waited)
 
         logger.info(f"possible_opponents: {group[1:]} "
-                    f"(group size {len(group)}, common events {sorted(common_events)})")
+                    f"(group size {len(group)}, cap {field_cap}, "
+                    f"common events {sorted(common_events)})")
 
-        if len(group) < config.min_players_per_match:
-            logger.info(f"Not enough players for a match yet ({len(group)})")
-            continue
+        enough = len(group) >= config.min_players_per_match
+        full = len(group) >= field_cap
+        waited_out = oldest_waited >= config.fill_wait_seconds
 
-        # Give a partial group a moment to fill up: a burst of players joining (or the
-        # app's own retry) should build one 6-way race, not three 1v1s. Once the oldest
-        # member has waited fill_wait_seconds we take what we have — a thin queue must
-        # still match the two people in it.
-        if len(group) < config.max_players_per_match and waited < config.fill_wait_seconds:
-            logger.info(f"Holding pop for {len(group)} players "
-                        f"({config.fill_wait_seconds - waited}s left to fill, max {config.max_players_per_match})")
+        if not enough or (not full and not waited_out):
+            # Hold the group (a burst of joins should build one 6-way race, not
+            # three 1v1s) and report its size to the people waiting in it.
+            taken.update(group)
+            publish_group_status(group, [group_docs.get(pid) for pid in group],
+                                 field_cap, sorted(common_events), fill_wait_left)
+            if enough:
+                logger.info(f"Holding pop for {len(group)} players "
+                            f"({fill_wait_left}s left to fill, max {field_cap})")
+            else:
+                logger.info(f"Not enough players for a match yet ({len(group)} of {field_cap})")
             continue
 
         # Everyone left in the group shares these; pick one fairly (not always the same).
         event = random.choice(sorted(common_events))
-        logger.info(f"Match found: {len(group)} players for {event}")
+        logger.info(f"Match found: {len(group)} players for {event} (format {field_cap})")
 
         for pid in group:
             matchmaking_pool.zrem("matchmaking_time", pid)
             matchmaking_pool.zrem("matchmaking_pool", pid)
             ranks.pop(pid, None)
-        taken.add(player_id)
+            taken.add(pid)
 
-        publish_match(group, event)
+        publish_match(group, event, field_cap)
 
 
 def terminate(signal, frame):
@@ -251,4 +322,6 @@ if __name__ == "__main__":
         logger.info("Finding matches...")
 
         find_matches()
-        time.sleep(5)
+        # Was a flat 5 s. The poll interval also bounds how quickly a held group's
+        # `groupStatus` ("2 of 6 joined") reaches the searching clients (B2: ≤2 s).
+        time.sleep(config.poll_seconds)
