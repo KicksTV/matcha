@@ -279,6 +279,13 @@ async def _drop_from_matches(ws, user_id):
     match_ids = list(MATCH_SESSIONS.pop(id(ws), set()) or [])
     if not match_ids or not user_id:
         return
+    # A reconnect that already resumed the match owns the user now: the old
+    # socket timing out afterwards must not overwrite the new status with
+    # `dropped`.
+    owner = match_listener.clients.get(str(user_id))
+    if owner is not None and owner is not ws:
+        logger.info(f'dropped push skipped: user {user_id} resumed on a newer socket')
+        return
     for match_id in match_ids:
         try:
             match = await get_match(match_id)
@@ -796,6 +803,10 @@ class MatchMaking(WebSocketEndpoint):
             await self.handle_leave_queue(ws, data)
             return
 
+        if data['type'] == 'resumeMatch':
+            await self.handle_resume_match(ws, data)
+            return
+
         user = await aget_user(str(data['userId']))
         # logger.debug(f"Fetched user: {user}")
 
@@ -1032,6 +1043,84 @@ class MatchMaking(WebSocketEndpoint):
         await del_user(user_id)
 
         
+
+    async def handle_resume_match(self, ws, data):
+        """Re-attach a reconnected socket to a match already under way.
+
+        iOS suspends the app in the background: heartbeat pings go unanswered,
+        matcha closes the socket (1008) and `_drop_from_matches` tells the field
+        this runner is `dropped`. The app then opens a new socket — without this
+        the runner stays dropped, is never subscribed to `match:<id>` and their
+        progress frames reach nobody. Idempotent: the same socket may resume
+        repeatedly (the client re-sends on every reconnect and foreground).
+        """
+        user_id = str(data.get('userId') or '')
+        match_id = str(data.get('matchId') or '')
+        if not user_id or not match_id:
+            return
+        match = await get_match(match_id)
+        if not match:
+            logger.info(f'resumeMatch: no match {match_id} for user {user_id}')
+            await ws.send_json({'type': 'resumeMatch', 'ok': False,
+                                'error': 'no_match', 'matchId': match_id})
+            return
+        runner = runner_for_match(match, user_id=user_id)
+        if not runner:
+            logger.info(f'resumeMatch: user {user_id} not in match {match_id}')
+            await ws.send_json({'type': 'resumeMatch', 'ok': False,
+                                'error': 'not_in_match', 'matchId': match_id})
+            return
+
+        # Own the socket like a fresh joiner so its disconnect is handled the
+        # same way (dropped push, queue cleanup) and matcha heartbeats it again.
+        # Keep the rich userDict a queue socket already carries (the on_disconnect
+        # REMOVE broadcast uses it); only fill a bare id for a fresh socket.
+        if not self.userDict or not self.userDict.get('id'):
+            self.userDict = {'id': user_id}
+        MatchMaking.add_session_to_match(ws, match_id)
+        try:
+            # This socket is now the user's match socket — replace any stale
+            # registration so match pushes reach the live connection. The old
+            # socket's on_disconnect guards against unregistering the new one.
+            owner = match_listener.clients.get(user_id)
+            if owner is not ws:
+                if owner is not None:
+                    match_listener.unregister(user_id)
+                match_listener.register(ws, user_id)
+            match_listener.add_user({'id': user_id})
+        except Exception as e:
+            logger.debug(f'resumeMatch: listener register failed: {e!r}')
+        if not self.ticker_task or self.ticker_task.done():
+            self.is_alive = True
+            self.ticker_task = asyncio.create_task(self.tick(ws))
+
+        player_id, _ = runner_identity(runner)
+        statuses = await get_match_statuses(match_id)
+        last = statuses.get(player_id) or {}
+        current = normalize_status(last.get('status'))
+        recovered = False
+        if current == 'dropped':
+            # They did not leave the race — they lost the socket. Put them back
+            # in it at the progress they had reached (progress-only frame).
+            await push_runner_status(
+                match_id, player_id, 'racing',
+                km=last.get('km'), elapsed=last.get('elapsedSeconds'),
+                place=last.get('place'),
+            )
+            recovered = True
+        logger.info(f'resumeMatch: user={user_id} match={match_id} '
+                    f'player={player_id} recovered={recovered}')
+        try:
+            await ws.send_json({
+                'type': 'resumeMatch',
+                'ok': True,
+                'matchId': int(match_id) if match_id.isdigit() else match_id,
+                'playerId': player_id,
+                'status': 'racing' if recovered else last.get('status'),
+                'recovered': recovered,
+            })
+        except Exception as e:
+            logger.debug(f'resumeMatch ack failed: {e!r}')
 
     async def handle_join_queue(self, ws, data):
         self.userDict = data['user']
