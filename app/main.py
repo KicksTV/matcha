@@ -139,18 +139,32 @@ def is_terminal(status) -> bool:
 
 
 def runner_for_match(match, *, player_id=None, user_id=None):
-    """Find one runner in a stored match doc by PLAYER id or USER id."""
+    """Find one runner in a stored match doc by PLAYER id or USER id.
+
+    The two identifiers are separate sequences and collide often — a 6-way
+    match can easily have one runner's player id equal to another runner's user
+    id (e.g. players 54..59, users 59..64). Pooling both into one key set then
+    picks whichever colliding runner comes first in the doc, so a relayed
+    `matchResult` (which carries the PLAYER id in both `playerResult.player`
+    and the top-level `userId`) can be attributed to the wrong runner and
+    leave the real finisher unfiled.
+
+    Every player-id match is therefore tried first, and user-id matching is
+    only a fallback for older/bot frames that carry a user id instead.
+    """
     if not match:
         return None
-    keys = set()
-    for value in (player_id, user_id):
-        if value not in (None, ''):
-            keys.add(str(value))
-    if not keys:
-        return None
-    for player in match.get('players') or []:
-        if str(player.get('id')) in keys or str(player.get('userId')) in keys:
-            return player
+    players = match.get('players') or []
+    if player_id not in (None, ''):
+        wanted = str(player_id)
+        for player in players:
+            if str(player.get('id')) == wanted:
+                return player
+    if user_id not in (None, ''):
+        wanted = str(user_id)
+        for player in players:
+            if str(player.get('userId')) == wanted:
+                return player
     return None
 
 
