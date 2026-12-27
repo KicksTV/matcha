@@ -1,4 +1,5 @@
 import asyncio
+import os
 from asyncio import exceptions
 import json
 import logging
@@ -1423,6 +1424,12 @@ def startup():
     logger.info("Fueled up and ready to roll out!")
 
 
+def health(request):
+    """Lightweight liveness probe for the container HEALTHCHECK (no auth, no Redis
+    round-trip so it still answers while Redis is restarting)."""
+    return JSONResponse({"status": "ok"})
+
+
 if config.environment == "debug":
     allowed_hosts=['127.0.0.1:8002', '172.23.109.48:8002', '192.168.0.38:8002']
 else:
@@ -1433,18 +1440,24 @@ middleware = [
         TrustedHostMiddleware,
         allowed_hosts=allowed_hosts,
     ),
-    Middleware(HTTPSRedirectMiddleware)
 ]
+# TLS is terminated by the proxy/edge in front of matcha; blind HTTP->HTTPS
+# redirects break the internal http://matcha:8002 and ws://matcha:8002 calls
+# (Django -> matcha, worker -> matcha, the app's matchmaking socket). Opt in only
+# when matcha itself is the public TLS terminator.
+if os.getenv("MATCHA_HTTPS_REDIRECT", "0") == "1":
+    middleware.append(Middleware(HTTPSRedirectMiddleware))
 
 routes = [
     Route("/queue-data/", queue_data, methods=["GET"]),
     Route("/queue-count/", get_queue_count, methods=["GET"]),
     Route("/match-config/", match_config, methods=["GET"]),
     Route("/match-event/", match_event, methods=["POST"]),
+    Route("/health", health, methods=["GET"]),
     WebSocketRoute("/match-making/", MatchMaking),
 ]
 
 if config.environment == "debug":
     routes.append(Mount("/", app=StaticFiles(directory="static"), name="static"))
 
-app = Starlette(debug=True, routes=routes, on_startup=[startup])
+app = Starlette(debug=(config.environment == "debug"), routes=routes, on_startup=[startup])
