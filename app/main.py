@@ -424,7 +424,7 @@ async def match_event(request):
 pub = redis.Redis(**config.redis_options)
 
 
-logger.debug(config.redis_options)
+logger.debug({k: v for k, v in config.redis_options.items() if k != "password"})
 
 class QueuePubSubListener(object):
     def __init__(self):
