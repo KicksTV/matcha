@@ -4,6 +4,7 @@ from asyncio import exceptions
 import json
 import logging
 import threading
+import time
 import redis
 import requests
 import traceback
@@ -446,6 +447,37 @@ async def strict_rank(request):
     return JSONResponse(_strict_rank_state())
 
 
+def worker_status(request):
+    """Last worker scan heartbeat (written by app/worker.py each poll).
+
+    Read-only monitoring surface for the Django matchmaking monitor: whether
+    the matching worker is alive, when it last scanned, and the
+    `N in queue (thin pool: …, strict rank: …)` snapshot it logged. Never
+    writes; a missing heartbeat (old worker / worker dead since boot) is
+    reported as available=false rather than an error.
+    """
+    try:
+        raw = pub.get(config.worker_status_key)
+    except Exception as e:
+        logger.error(f"worker_status: redis read failed: {e}")
+        return JSONResponse({"available": False, "error": "redis unavailable"}, status_code=503)
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", "replace")
+    if not raw:
+        return JSONResponse({"available": False})
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return JSONResponse({"available": False, "error": "bad heartbeat payload"})
+    if not isinstance(payload, dict):
+        return JSONResponse({"available": False})
+    payload["available"] = True
+    last_scan = payload.get("lastScanAt")
+    if isinstance(last_scan, (int, float)):
+        payload["ageSeconds"] = max(0, round(time.time() - float(last_scan), 1))
+    return JSONResponse(payload)
+
+
 def match_config(request):
     """The race formats this matchmaker actually honours (B1).
 
@@ -460,6 +492,7 @@ def match_config(request):
         'supported': list(config.supported_field_sizes),
         'fillWaitSeconds': config.fill_wait_seconds,
         'pollSeconds': config.poll_seconds,
+        'thinPoolThreshold': config.thin_pool_threshold,
         'groupStatus': True,
         'progressSnapshot': '/api/matches/<id>/progress/',
         'strictRank': _strict_rank_state(),
@@ -1549,6 +1582,7 @@ routes = [
     Route("/queue-count/", get_queue_count, methods=["GET"]),
     Route("/match-config/", match_config, methods=["GET"]),
     Route("/strict-rank/", strict_rank, methods=["GET", "POST"]),
+    Route("/worker-status/", worker_status, methods=["GET"]),
     Route("/match-event/", match_event, methods=["POST"]),
     Route("/health", health, methods=["GET"]),
     WebSocketRoute("/match-making/", MatchMaking),

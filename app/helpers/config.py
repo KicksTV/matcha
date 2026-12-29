@@ -28,6 +28,11 @@ class Config:
         "1", "true", "yes", "on",
     ) or os.getenv("MATCH_STRICT_RANK", "").strip().lower() in ("1", "true", "yes", "on")
     strict_rank_key = "matchmaking:strict_rank"
+    # Last scan heartbeat written by the worker (JSON: lastScanAt, queueCount,
+    # thinPool, strictRank, line). Read by GET /worker-status/ so the Django
+    # monitoring page can show whether the worker is alive and what it saw last
+    # without reading container logs.
+    worker_status_key = "matchmaking:worker_status"
     # How long a partial group is held back hoping to fill to max_players_per_match.
     # Only in effect while the pool has nothing else to offer that player; after this
     # many seconds the group pops with whoever it has (down to 2).

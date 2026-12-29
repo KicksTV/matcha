@@ -198,6 +198,30 @@ def publish_group_status(group: list, group_docs: list, field_cap: int, events: 
         logger.error(f"Failed to publish groupStatus: {e}")
 
 
+def publish_worker_status(numb_in_queue: int, thin_pool: bool, strict_rank: bool):
+    """Record the last scan for GET /worker-status/ (monitoring page).
+
+    Best-effort: a Redis blip must never abort matchmaking, so failures are
+    only logged. The scan timestamp is wall-clock epoch seconds.
+    """
+    payload = {
+        "lastScanAt": time.time(),
+        "queueCount": int(numb_in_queue),
+        "thinPool": bool(thin_pool),
+        "strictRank": bool(strict_rank),
+        "line": (f"{numb_in_queue} in queue (thin pool: {thin_pool}, "
+                 f"strict rank: {strict_rank})"),
+        "pollSeconds": config.poll_seconds,
+        "fillWaitSeconds": config.fill_wait_seconds,
+        "minPlayers": config.min_players_per_match,
+        "thinPoolThreshold": config.thin_pool_threshold,
+    }
+    try:
+        matchmaking_pool.set(config.worker_status_key, json.dumps(payload))
+    except Exception as e:
+        logger.error(f"failed to publish worker status: {e}")
+
+
 def find_matches():
     """Group queued players into one match of the race format they asked for.
 
@@ -223,6 +247,7 @@ def find_matches():
 
     logger.info(f"------------------------------")
     logger.info(f"{numb_in_queue} in queue (thin pool: {thin_pool}, strict rank: {strict_rank})")
+    publish_worker_status(numb_in_queue, thin_pool, strict_rank)
 
     taken = set()
 
