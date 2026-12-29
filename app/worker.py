@@ -98,6 +98,39 @@ def _waited_seconds(queued_at) -> int:
         return 0
 
 
+def _strict_rank_requested() -> bool:
+    """True when the thin-pool rank bypass must be disabled for this scan.
+
+    Two explicit opt-ins, neither debug-only:
+      * MATCH_DISABLE_THIN_POOL=1 / MATCH_STRICT_RANK=1 in the worker's environment
+        (forces strict rank matching for every scan; stays on across restarts), or
+      * the runtime Redis flag toggled via matcha's POST /strict-rank/ (which the
+        bot runner sets for a test run with `enforce_rank=true`).
+    """
+    if config.disable_thin_pool:
+        return True
+    try:
+        raw = matchmaking_pool.get(config.strict_rank_key)
+    except Exception as e:  # a Redis blip must not silently change matching
+        logger.error(f"strict-rank flag read failed: {e}")
+        return False
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", "replace")
+    return str(raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _thin_pool(numb_in_queue: int, strict_rank: bool) -> bool:
+    """Is the pool thin enough to skip rank filtering?
+
+    Strict rank matching disables the escape hatch: the pool is never treated as
+    thin, so `_rank_window()` returns the real widening window and the per-opponent
+    both-directions `_within` check runs even with 2 runners queued.
+    """
+    if strict_rank:
+        return False
+    return numb_in_queue <= config.thin_pool_threshold
+
+
 def _rank_window(waited: int, thin_pool: bool) -> Optional[float]:
     """How far apart two ordinals may be before they are not comparable.
 
@@ -184,11 +217,12 @@ def find_matches():
     queued = [(_as_str(pid), score) for pid, score in
               matchmaking_pool.zscan_iter("matchmaking_time")]
     numb_in_queue = len(queued)
-    thin_pool = numb_in_queue <= config.thin_pool_threshold
+    strict_rank = _strict_rank_requested()
+    thin_pool = _thin_pool(numb_in_queue, strict_rank)
     queue_times = {player_id: score for player_id, score in queued}
 
     logger.info(f"------------------------------")
-    logger.info(f"{numb_in_queue} in queue (thin pool: {thin_pool})")
+    logger.info(f"{numb_in_queue} in queue (thin pool: {thin_pool}, strict rank: {strict_rank})")
 
     taken = set()
 

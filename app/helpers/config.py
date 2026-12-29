@@ -19,6 +19,15 @@ class Config:
     # Below this many players in the pool the rank window is ignored entirely: with a
     # thin queue, waiting for the perfect opponent means waiting forever.
     thin_pool_threshold = int(os.getenv("MATCH_THIN_POOL", 10) or 10)
+    # Explicit opt-out of the thin-pool shortcut: when true the worker ALWAYS applies
+    # the real rank window, even with only a couple of runners queued. Default off
+    # (the product rule for a thin pool is unchanged). Can also be switched at runtime
+    # for a test run through the Redis key below (POST /strict-rank/, or the bot
+    # runner's `enforce_rank=true`).
+    disable_thin_pool = os.getenv("MATCH_DISABLE_THIN_POOL", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    ) or os.getenv("MATCH_STRICT_RANK", "").strip().lower() in ("1", "true", "yes", "on")
+    strict_rank_key = "matchmaking:strict_rank"
     # How long a partial group is held back hoping to fill to max_players_per_match.
     # Only in effect while the pool has nothing else to offer that player; after this
     # many seconds the group pops with whoever it has (down to 2).

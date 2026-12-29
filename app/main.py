@@ -391,6 +391,61 @@ def get_queue_count(request):
     logger.debug(f"queue count: {count}")
     return JSONResponse({"queueCount": count})
 
+def _strict_rank_state():
+    """Current strict-rank setting: runtime flag + env default + effective result."""
+    raw = pub.get(config.strict_rank_key)
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", "replace")
+    runtime = str(raw or "").strip().lower() in ("1", "true", "yes", "on")
+    return {
+        "enabled": runtime,                 # runtime toggle stored in Redis
+        "forcedByEnv": bool(config.disable_thin_pool),
+        "effective": bool(runtime or config.disable_thin_pool),
+    }
+
+
+async def strict_rank(request):
+    """Read or toggle strict rank matching (no thin-pool bypass).
+
+    GET  /strict-rank/                 -> {enabled, forcedByEnv, effective}
+    POST /strict-rank/ {enabled: bool} -> set the runtime flag and return the state
+
+    This is the runtime switch the dev bot harness drives (`enforce_rank=true` on
+    its POST /bots), so a test run can exercise the real rank window in a thin
+    pool without restarting the worker. `MATCH_DISABLE_THIN_POOL=1` in the worker's
+    environment forces it on regardless of this flag.
+    """
+    if request.method == "POST":
+        if config.internal_token:
+            given = request.headers.get("x-matcha-token") or ""
+            if given != config.internal_token:
+                return JSONResponse({"error": "forbidden"}, status_code=403)
+        raw = request.query_params.get("enabled")
+        if raw is None:
+            try:
+                data = await request.json()
+                if isinstance(data, dict):
+                    raw = data.get("enabled")
+            except Exception:
+                raw = None
+        if raw is None:
+            return JSONResponse({"error": "enabled is required"}, status_code=400)
+        if isinstance(raw, bool):
+            on = raw
+        else:
+            on = str(raw).strip().lower() in ("1", "true", "yes", "on")
+        try:
+            if on:
+                pub.set(config.strict_rank_key, "1")
+            else:
+                pub.delete(config.strict_rank_key)
+        except Exception as e:
+            logger.error(f"failed to set strict-rank flag: {e}")
+            return JSONResponse({"error": "redis unavailable"}, status_code=503)
+        logger.info(f"strict rank matching {'ENABLED' if on else 'disabled'} (enabled={on})")
+    return JSONResponse(_strict_rank_state())
+
+
 def match_config(request):
     """The race formats this matchmaker actually honours (B1).
 
@@ -407,6 +462,7 @@ def match_config(request):
         'pollSeconds': config.poll_seconds,
         'groupStatus': True,
         'progressSnapshot': '/api/matches/<id>/progress/',
+        'strictRank': _strict_rank_state(),
     })
 
 
@@ -1492,6 +1548,7 @@ routes = [
     Route("/queue-data/", queue_data, methods=["GET"]),
     Route("/queue-count/", get_queue_count, methods=["GET"]),
     Route("/match-config/", match_config, methods=["GET"]),
+    Route("/strict-rank/", strict_rank, methods=["GET", "POST"]),
     Route("/match-event/", match_event, methods=["POST"]),
     Route("/health", health, methods=["GET"]),
     WebSocketRoute("/match-making/", MatchMaking),
