@@ -76,16 +76,48 @@ HEART_BEAT_INTERVAL = 3.0
 # loop instead.
 MAIN_LOOP = None
 
+# One lock per socket: uvicorn owns the socket on MAIN_LOOP, and every frame
+# (pings, progress broadcasts, match events, queue updates) must be written
+# through this single serialised path. The old sync broadcast_json called
+# asyncio.run(ws.send_json(...)) from a worker thread — a second event loop
+# writing the same transport interleaved frames with the heartbeat and the
+# clients got malformed JSON ("Extra data" / empty frames), then dropped.
+_WS_SEND_LOCKS = {}
+
+
+def _ws_lock(ws) -> asyncio.Lock:
+    lock = _WS_SEND_LOCKS.get(id(ws))
+    if lock is None:
+        lock = asyncio.Lock()
+        _WS_SEND_LOCKS[id(ws)] = lock
+    return lock
+
+
+async def _send_ws_async(ws, payload: dict):
+    """Send one frame to ws on the loop that owns it, serialised per socket."""
+    async with _ws_lock(ws):
+        await ws.send_json(payload)
+
+
+def _on_main_loop() -> bool:
+    try:
+        return MAIN_LOOP is not None and asyncio.get_running_loop() is MAIN_LOOP
+    except RuntimeError:
+        return False
+
 
 def send_to_socket(ws, payload: dict) -> bool:
     """Send a frame to a websocket from whichever thread we are on."""
     try:
         loop = MAIN_LOOP
-        if loop is not None and loop.is_running():
-            fut = asyncio.run_coroutine_threadsafe(ws.send_json(payload), loop)
+        coro = _send_ws_async(ws, payload)
+        if _on_main_loop():
+            asyncio.ensure_future(coro)
+        elif loop is not None and loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(coro, loop)
             fut.result(timeout=5)
         else:
-            asyncio.run(ws.send_json(payload))
+            asyncio.run(coro)
         return True
     except Exception as e:
         logger.error(f'failed to send {payload.get("type")} to socket: {e!r}')
@@ -324,7 +356,7 @@ async def is_websocket_active(ws: WebSocket) -> bool:
     if not (ws.application_state == WebSocketState.CONNECTED and ws.client_state == WebSocketState.CONNECTED):
         return False
     try:
-        await asyncio.wait_for(ws.send_json({'type': 'ping'}), HEART_BEAT_INTERVAL)
+        await asyncio.wait_for(_send_ws_async(ws, {'type': 'ping'}), HEART_BEAT_INTERVAL)
         message = await asyncio.wait_for(ws.receive(), HEART_BEAT_INTERVAL)
         assert message['type'] == 'pong'
     except Exception as e:  # asyncio.TimeoutError and ws.close()
@@ -748,6 +780,7 @@ class MatchMaking(WebSocketEndpoint):
         self.is_alive = False
         if self.ticker_task:
             self.ticker_task.cancel()
+        _WS_SEND_LOCKS.pop(id(websocket), None)
 
         if user_id:
             # A stale socket for this user must not evict the current one. The bot workflow
@@ -795,7 +828,7 @@ class MatchMaking(WebSocketEndpoint):
             # finished/dnf'd, the rest of the field must see them as `dropped` (B4).
             await _drop_from_matches(websocket, user_id)
 
-            await sync_to_async(self.broadcast_json)(
+            await self.broadcast_json_async(
                 self.channel_name,
                 {"type": "updateQueue", "action": "REMOVE", "user": self.userDict}
             )
@@ -832,13 +865,13 @@ class MatchMaking(WebSocketEndpoint):
         elif data['type'] == 'updateQueue':
             if data['action'] == 'ADD':
                 # notify about a new person joining queue
-                await sync_to_async(self.broadcast_json)(
+                await self.broadcast_json_async(
                     self.channel_name,
                     {"type": "updateQueue", "action": "ADD", "user": user}
                 )
             elif data['action'] == 'REMOVE':
                  # notify about a new person joining queue
-                await sync_to_async(self.broadcast_json)(
+                await self.broadcast_json_async(
                     self.channel_name,
                     {"type": "updateQueue", "action": "REMOVE", "user": data['user']}
                 )
@@ -850,7 +883,7 @@ class MatchMaking(WebSocketEndpoint):
                 # Reset before each ping: leaving it True meant a dead socket was never
                 # detected after the first pong.
                 self.received_pong = False
-                await asyncio.wait_for(ws.send_json({"type": 'ping'}), HEART_BEAT_INTERVAL)
+                await asyncio.wait_for(_send_ws_async(ws, {"type": 'ping'}), HEART_BEAT_INTERVAL)
                 # await asyncio.wait_for(self.received_pong(), HEART_BEAT_INTERVAL)
 
                 counter = 0
@@ -880,11 +913,14 @@ class MatchMaking(WebSocketEndpoint):
         MATCH_SESSIONS.setdefault(id(ws), set()).add(str(match_id))
 
     @staticmethod
-    async def broadcast_json_async(channel: str, json_payload: dict):
+    async def broadcast_json_async(channel: str, json_payload: dict,
+                                   init_ws=None):
         """Send a frame from an async handler (the loop owns the sockets there)."""
         for ws in list(match_making_sessions.get(channel, [])):
+            if ws is init_ws:
+                continue
             try:
-                await ws.send_json(json_payload)
+                await _send_ws_async(ws, json_payload)
             except Exception as e:
                 logger.debug(e)
                 try:
@@ -893,7 +929,12 @@ class MatchMaking(WebSocketEndpoint):
                     pass
 
     @staticmethod
-    def broadcast_json(channel: str, json: dict, init_ws: WebSocket = None):
+    def broadcast_json(channel: str, json: dict, init_ws=None):
+        """Sync-safe broadcast: hands the send to MAIN_LOOP, never a private loop.
+
+        Callers from listener threads / sync_to_async workers block until the
+        frames are written; a call already on MAIN_LOOP schedules a task.
+        """
         logger.debug(f'Received data for channel {channel} to broadcast: {json}')
         if channel.startswith('match:'):
             # how many live sockets this broadcast can actually reach — 0 or 1 here
@@ -902,21 +943,20 @@ class MatchMaking(WebSocketEndpoint):
                 f'broadcast {json.get("type")} -> {channel} has '
                 f'{len(match_making_sessions.get(channel, []))} socket(s)'
             )
-        # logger.debug(f'match_making_sessions: {match_making_sessions}')
-        if channel in match_making_sessions:
-            for ws in list(match_making_sessions[channel]):
-                if ws != init_ws:
-                    try:
-                        asyncio.run(ws.send_json(json))
-                    except Exception as e:
-                        logger.debug(e)
-                        try:
-                            index = match_making_sessions[channel].index(ws)
-                            match_making_sessions[channel].pop(index)
-                        except Exception as ee:
-                            logger.debug(ee)
-                            logger.debug(index)
-                            logger.debug(match_making_sessions)
+        if channel not in match_making_sessions:
+            return
+        coro = MatchMaking.broadcast_json_async(channel, json, init_ws=init_ws)
+        try:
+            loop = MAIN_LOOP
+            if _on_main_loop():
+                asyncio.ensure_future(coro)
+            elif loop is not None and loop.is_running():
+                fut = asyncio.run_coroutine_threadsafe(coro, loop)
+                fut.result(timeout=5)
+            else:
+                asyncio.run(coro)
+        except Exception as e:
+            logger.debug(f'broadcast_json failed: {e!r}')
 
 
 
@@ -1044,7 +1084,7 @@ class MatchMaking(WebSocketEndpoint):
         # logger.debug(f"Registered user into queue: {user}")
 
         # was missing `await`, so the REMOVE broadcast never actually went out
-        await sync_to_async(self.broadcast_json)('match-making', {
+        await self.broadcast_json_async('match-making', {
                 'type': 'updateQueue',
                 'action': 'REMOVE',
                 'user': {
@@ -1076,14 +1116,14 @@ class MatchMaking(WebSocketEndpoint):
         match = await get_match(match_id)
         if not match:
             logger.info(f'resumeMatch: no match {match_id} for user {user_id}')
-            await ws.send_json({'type': 'resumeMatch', 'ok': False,
-                                'error': 'no_match', 'matchId': match_id})
+            await _send_ws_async(ws, {'type': 'resumeMatch', 'ok': False,
+                                      'error': 'no_match', 'matchId': match_id})
             return
         runner = runner_for_match(match, user_id=user_id)
         if not runner:
             logger.info(f'resumeMatch: user {user_id} not in match {match_id}')
-            await ws.send_json({'type': 'resumeMatch', 'ok': False,
-                                'error': 'not_in_match', 'matchId': match_id})
+            await _send_ws_async(ws, {'type': 'resumeMatch', 'ok': False,
+                                      'error': 'not_in_match', 'matchId': match_id})
             return
 
         # Own the socket like a fresh joiner so its disconnect is handled the
@@ -1126,7 +1166,7 @@ class MatchMaking(WebSocketEndpoint):
         logger.info(f'resumeMatch: user={user_id} match={match_id} '
                     f'player={player_id} recovered={recovered}')
         try:
-            await ws.send_json({
+            await _send_ws_async(ws, {
                 'type': 'resumeMatch',
                 'ok': True,
                 'matchId': int(match_id) if match_id.isdigit() else match_id,
@@ -1307,7 +1347,7 @@ class MatchMaking(WebSocketEndpoint):
                 # B5: throttled progress snapshot to Django (background, non-blocking).
                 _report_progress(match_id, player_id, user_id, tick)
 
-            await sync_to_async(self.broadcast_json)(f'match:{match_id}', frame)
+            await self.broadcast_json_async(f'match:{match_id}', frame)
         except Exception as e:
             logger.debug(f'Got error: {e}')
             logger.debug(f'Received result: {result}')
