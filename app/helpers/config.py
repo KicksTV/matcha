@@ -33,6 +33,13 @@ class Config:
     # monitoring page can show whether the worker is alive and what it saw last
     # without reading container logs.
     worker_status_key = "matchmaking:worker_status"
+    # Operator global queue-block flag (set from the monitoring page). While ON
+    # new joins are refused and the worker skips matching. JSON {"blocked":bool,"reason":str}.
+    queue_blocked_key = "matchmaking:queue_blocked"
+    queue_blocked_default = os.getenv("QUEUE_BLOCKED", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+    queue_blocked_reason = os.getenv("QUEUE_BLOCKED_REASON", "")
     # How long a partial group is held back hoping to fill to max_players_per_match.
     # Only in effect while the pool has nothing else to offer that player; after this
     # many seconds the group pops with whoever it has (down to 2).

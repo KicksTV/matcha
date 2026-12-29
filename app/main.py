@@ -478,6 +478,174 @@ def worker_status(request):
     return JSONResponse(payload)
 
 
+def _queue_blocked_state():
+    """Operator global queue-block state (Redis runtime flag + env default)."""
+    raw = None
+    try:
+        raw = pub.get(config.queue_blocked_key)
+    except Exception as e:
+        logger.error(f"queue_blocked: redis read failed: {e}")
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", "replace")
+    runtime = False
+    reason = ""
+    if raw:
+        try:
+            payload = json.loads(raw)
+            if isinstance(payload, dict):
+                runtime = bool(payload.get("blocked"))
+                reason = str(payload.get("reason") or "")
+        except (TypeError, ValueError):
+            runtime = str(raw).strip().lower() in ("1", "true", "yes", "on")
+    effective = bool(runtime or config.queue_blocked_default)
+    if not reason and effective:
+        reason = config.queue_blocked_reason
+    return {
+        "blocked": effective,
+        "reason": reason,
+        "enabled": bool(runtime),
+        "forcedByEnv": bool(config.queue_blocked_default),
+    }
+
+
+async def queue_blocked(request):
+    """Read or toggle the global queue-block flag.
+
+    GET  /queue-blocked/                       -> {blocked, reason, enabled, forcedByEnv}
+    POST /queue-blocked/ {blocked: bool, reason: str}  (internal token gated)
+    While ON, handle_join_queue refuses joins and the worker skips matching.
+    """
+    if request.method == "POST":
+        if config.internal_token:
+            given = request.headers.get("x-matcha-token") or ""
+            if given != config.internal_token:
+                return JSONResponse({"error": "forbidden"}, status_code=403)
+        data = {}
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                data = body
+        except Exception:
+            data = {}
+        raw = data.get("blocked") if "blocked" in data else data.get("enabled")
+        if raw is None:
+            raw = request.query_params.get("blocked")
+        if raw is None:
+            raw = request.query_params.get("enabled")
+        if raw is None:
+            return JSONResponse({"error": "blocked is required"}, status_code=400)
+        if isinstance(raw, bool):
+            on = raw
+        else:
+            on = str(raw).strip().lower() in ("1", "true", "yes", "on")
+        reason = str(data.get("reason") or request.query_params.get("reason") or "").strip()
+        try:
+            if on:
+                pub.set(config.queue_blocked_key, json.dumps({"blocked": True, "reason": reason}))
+            else:
+                pub.delete(config.queue_blocked_key)
+        except Exception as e:
+            logger.error(f"failed to set queue-blocked flag: {e}")
+            return JSONResponse({"error": "redis unavailable"}, status_code=503)
+        logger.info(f"queue blocked {'ENABLED' if on else 'disabled'} (reason={reason!r})")
+        frame = {"type": "queueBlocked", "blocked": bool(on), "reason": reason, "queued": True}
+        for member, ws in list(queue_listener.clients.items()):
+            try:
+                send_to_socket(ws, frame)
+            except Exception as e:
+                logger.debug(f"queueBlocked notify failed for {member}: {e!r}")
+    return JSONResponse(_queue_blocked_state())
+
+
+async def queue_kick(request):
+    """Remove a queued runner server-side (operator 'Kick' button).
+
+    POST /queue/kick/ {userId}  (internal token gated)
+    Deletes them from the Redis pool/time/user doc, unregisters their queue
+    socket, tells their phone `queueKicked`, broadcasts updateQueue REMOVE and
+    closes the socket. The worker re-reads the pool every scan, so a kicked
+    runner can never be matched after this returns.
+    """
+    if request.method != "POST":
+        return JSONResponse({"error": "method not allowed"}, status_code=405)
+    if config.internal_token:
+        given = request.headers.get("x-matcha-token") or ""
+        if given != config.internal_token:
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+    data = {}
+    try:
+        body = await request.json()
+        if isinstance(body, dict):
+            data = body
+    except Exception:
+        data = {}
+    raw_id = data.get("userId") if data.get("userId") is not None else data.get("user_id")
+    if raw_id is None:
+        raw_id = data.get("id")
+    user_id = str(raw_id).strip() if raw_id is not None else ""
+    if not user_id:
+        return JSONResponse({"error": "userId is required"}, status_code=400)
+
+    ws = queue_listener.clients.get(user_id)
+    in_pool = False
+    try:
+        in_pool = pub.zscore("matchmaking_pool", user_id) is not None
+    except Exception as e:
+        logger.debug(f"queue_kick: pool check for {user_id} failed: {e!r}")
+    if not in_pool and ws is None and user_id not in queue_listener.users:
+        # Not queued: never touch user:* for someone we are not removing (they
+        # could be mid-match). Kicking twice is a harmless no-op.
+        return JSONResponse({"ok": True, "kicked": True, "userId": user_id,
+                             "wasQueued": False})
+
+    user = None
+    try:
+        user = await aget_user(user_id)
+    except Exception as e:
+        logger.debug(f"queue_kick: aget_user({user_id}) failed: {e!r}")
+    try:
+        await _remove_user_queue(user_id)
+    except Exception as e:
+        logger.error(f"queue_kick: _remove_user_queue({user_id}) failed: {e!r}")
+    try:
+        await del_user(user_id)
+    except Exception as e:
+        logger.error(f"queue_kick: del_user({user_id}) failed: {e!r}")
+    if ws is not None:
+        try:
+            if user_id in queue_listener.clients:
+                queue_listener.unregister(user_id)
+            queue_listener.remove_user(user_id)
+        except Exception as e:
+            logger.debug(f"queue_kick: listener cleanup failed: {e!r}")
+
+    remove_user = user if isinstance(user, dict) else {"id": user_id}
+    try:
+        await MatchMaking.broadcast_json_async("match-making", {
+            "type": "updateQueue", "action": "REMOVE", "user": remove_user,
+        })
+    except Exception as e:
+        logger.debug(f"queue_kick: REMOVE broadcast failed: {e!r}")
+
+    message = str(data.get("message") or "You were removed from the queue by an operator.")
+    if ws is not None:
+        try:
+            await _send_ws_async(ws, {"type": "queueKicked", "message": message, "userId": user_id})
+        except Exception as e:
+            logger.debug(f"queue_kick: send queueKicked failed: {e!r}")
+        try:
+            await ws.close(code=4001)
+        except Exception as e:
+            logger.debug(f"queue_kick: close socket failed: {e!r}")
+    logger.info(f"queue_kick: user {user_id} removed (in_pool={in_pool} ws={ws is not None})")
+    return JSONResponse({
+        "ok": True,
+        "kicked": True,
+        "userId": user_id,
+        "wasQueued": True,
+    })
+
+
 def match_config(request):
     """The race formats this matchmaker actually honours (B1).
 
@@ -1267,6 +1435,15 @@ class MatchMaking(WebSocketEndpoint):
             logger.debug(f'resumeMatch ack failed: {e!r}')
 
     async def handle_join_queue(self, ws, data):
+        block = _queue_blocked_state()
+        if block.get("blocked"):
+            await _send_ws_async(ws, {
+                "type": "queueBlocked",
+                "blocked": True,
+                "reason": block.get("reason") or "",
+                "queued": False,
+            })
+            return
         self.userDict = data['user']
         logger.debug(self.userDict)
         user_id = str(self.userDict["id"])
@@ -1582,6 +1759,8 @@ routes = [
     Route("/queue-count/", get_queue_count, methods=["GET"]),
     Route("/match-config/", match_config, methods=["GET"]),
     Route("/strict-rank/", strict_rank, methods=["GET", "POST"]),
+    Route("/queue-blocked/", queue_blocked, methods=["GET", "POST"]),
+    Route("/queue/kick/", queue_kick, methods=["POST"]),
     Route("/worker-status/", worker_status, methods=["GET"]),
     Route("/match-event/", match_event, methods=["POST"]),
     Route("/health", health, methods=["GET"]),

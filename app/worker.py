@@ -222,6 +222,28 @@ def publish_worker_status(numb_in_queue: int, thin_pool: bool, strict_rank: bool
         logger.error(f"failed to publish worker status: {e}")
 
 
+def is_queue_blocked() -> bool:
+    """True while an operator has paused queueing/matching globally."""
+    if config.queue_blocked_default:
+        return True
+    try:
+        raw = pub.get(config.queue_blocked_key)
+    except Exception as e:
+        logger.error(f"queue block check failed: {e}")
+        return False
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", "replace")
+    if not raw:
+        return False
+    try:
+        payload = json.loads(raw)
+        if isinstance(payload, dict):
+            return bool(payload.get("blocked"))
+    except (TypeError, ValueError):
+        pass
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
 def find_matches():
     """Group queued players into one match of the race format they asked for.
 
@@ -248,6 +270,10 @@ def find_matches():
     logger.info(f"------------------------------")
     logger.info(f"{numb_in_queue} in queue (thin pool: {thin_pool}, strict rank: {strict_rank})")
     publish_worker_status(numb_in_queue, thin_pool, strict_rank)
+
+    if is_queue_blocked():
+        logger.info("Queue blocked by operator — skipping matchmaking this scan")
+        return
 
     taken = set()
 
