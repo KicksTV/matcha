@@ -109,6 +109,10 @@ class HandleMatchResultTest(unittest.IsolatedAsyncioTestCase):
             def broadcast_json(channel, payload, init_ws=None):
                 broadcast.append((channel, payload))
 
+            @staticmethod
+            async def broadcast_json_async(channel, payload, init_ws=None):
+                broadcast.append((channel, payload))
+
         def fake_sync_to_async(fn):
             async def call(*args, **kwargs):
                 return fn(*args, **kwargs)
@@ -121,6 +125,8 @@ class HandleMatchResultTest(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(main, 'sync_to_async', fake_sync_to_async),
             mock.patch.object(main.MatchMaking, 'broadcast_json',
                               staticmethod(Stub.broadcast_json)),
+            mock.patch.object(main.MatchMaking, 'broadcast_json_async',
+                              staticmethod(Stub.broadcast_json_async)),
         ]
         for p in self._patches:
             p.start()
