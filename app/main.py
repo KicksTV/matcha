@@ -43,6 +43,7 @@ from app.helpers.db import (
     insert_match_response,
     update_match_proceeding,
     get_match,
+    add_friend_match,
 )
 from app.helpers.elo import calculate_new_rating
 from app.helpers.matchmaking import (
@@ -708,6 +709,30 @@ async def match_event(request):
     )
     return JSONResponse({'ok': True, 'matchId': match_id, 'playerId': player_id,
                          'frame': frame})
+
+
+async def friend_match(request):
+    """Django -> matcha: register a friend-challenge match (no queue pop).
+
+    POST {match: {id, players: [...], event, ...}} (or the match itself). The
+    Django row already carries the full roster; storing it here lets the live
+    relay's `resumeMatch` subscribe both runners to `match:<id>`.
+    """
+    if config.internal_token:
+        given = request.headers.get('x-matcha-token') or ''
+        if given != config.internal_token:
+            return JSONResponse({'error': 'forbidden'}, status_code=403)
+    try:
+        data = await request.json()
+    except Exception:
+        return JSONResponse({'error': 'bad json'}, status_code=400)
+    match = data.get('match') if isinstance(data, dict) and isinstance(data.get('match'), dict) else data
+    if not isinstance(match, dict) or not match.get('id') or not isinstance(match.get('players'), list):
+        return JSONResponse({'error': 'match with id and players required'}, status_code=400)
+    doc = await add_friend_match(match)
+    logger.info(f'friend-match registered: id={doc.get("id")} '
+                f'players={[p.get("id") for p in doc.get("players") or []]}')
+    return JSONResponse({'ok': True, 'matchId': doc.get('id')})
 
 
 pub = redis.Redis(**config.redis_options)
@@ -1763,6 +1788,7 @@ routes = [
     Route("/queue/kick/", queue_kick, methods=["POST"]),
     Route("/worker-status/", worker_status, methods=["GET"]),
     Route("/match-event/", match_event, methods=["POST"]),
+    Route("/friend-match/", friend_match, methods=["POST"]),
     Route("/health", health, methods=["GET"]),
     WebSocketRoute("/match-making/", MatchMaking),
 ]

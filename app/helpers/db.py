@@ -207,3 +207,23 @@ async def get_match_responses(match_id: str):
         return match
     else:
         return None
+
+async def add_friend_match(match: dict):
+    """Store a Django-created friend race so `resumeMatch` can find it.
+
+    Friend challenges skip the queue pop, so there is no worker `publish_match`
+    to put the match in Redis. The row is already agreed (both runners accepted)
+    — mark it proceeding with every slot ACCEPTED so nothing treats it as a pop
+    still waiting for answers.
+    """
+    conn = await aioredis.from_url(f"{config.redis_url}", encoding="utf-8")
+    doc = dict(match or {})
+    players = doc.get('players') or []
+    doc['status'] = doc.get('status') or 'STARTING'
+    doc['proceeding'] = True
+    doc['timedout'] = False
+    doc['responses'] = ['ACCEPTED' for _ in players]
+    match_id = doc.get("id")
+    await conn.json().set(f'match:{match_id}', "$", doc)
+    await conn.aclose()
+    return doc
