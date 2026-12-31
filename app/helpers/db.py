@@ -65,6 +65,10 @@ async def add_user(userDict: dict) -> dict:
         "fieldSize": normalize_field_size(userDict.get('fieldSize')),
         # B11: the tile/avatar can be drawn from the queue doc itself (groupStatus).
         "avatar": player.get('avatar'),
+        # The route the runner picked for this race. Django's Match.init() reads
+        # player['route'] to stamp SeasonResult.route_id — without it Match
+        # history has no route map or playback for the race.
+        "route": userDict.get('route'),
     }
     # Whatever the app sent of the season-rank shape rides along so a groupStatus
     # roster renders like Django's PlayerRank payload (mu/sigma/season/inPlacements).
@@ -77,12 +81,17 @@ async def add_user(userDict: dict) -> dict:
     return user
 
 
-async def update_queue_prefs(user_id: str, ordinal: float, field_size=None, avatar=None):
+async def update_queue_prefs(user_id: str, ordinal: float, field_size=None, avatar=None,
+                             route=None):
     """Refresh the per-join fields of an existing queue doc.
 
     A returning runner keeps their doc (`add_user` is skipped) — but the format they
     are queueing for NOW is what the worker must honour, so fieldSize is rewritten on
     every join. Avatar is only touched when the client actually sent one.
+
+    Route is always rewritten too: a runner can pick a different route between
+    races (or clear it), and the stale doc value would otherwise be stamped on the
+    next SeasonResult.
     """
     conn = await aioredis.from_url(f"{config.redis_url}", encoding="utf-8")
     try:
@@ -92,6 +101,7 @@ async def update_queue_prefs(user_id: str, ordinal: float, field_size=None, avat
                                   normalize_field_size(field_size))
         if avatar:
             await conn.json().set(f'user:{user_id}', ".avatar", avatar)
+        await conn.json().set(f'user:{user_id}', ".route", route)
     finally:
         await conn.aclose()
 

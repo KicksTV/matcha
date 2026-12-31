@@ -1470,6 +1470,7 @@ class MatchMaking(WebSocketEndpoint):
             await update_queue_prefs(
                 user_id, ordinal, field_size=field_size,
                 avatar=player.get('avatar'),
+                route=self.userDict.get('route'),
             )
             user = await aget_user(user_id) or user
         
